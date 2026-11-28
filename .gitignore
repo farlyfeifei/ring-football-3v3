@@ -1,0 +1,16 @@
+# build artifacts — do not commit firmware binaries
+build-out/
+out/
+dist_pkg/
+*.bin
+*.elf
+*.map
+*.o
+*.a
+*.exe
+host_preview
+render_previews
+.pio/
+.vscode/
+.DS_Store
+Thumbs.db

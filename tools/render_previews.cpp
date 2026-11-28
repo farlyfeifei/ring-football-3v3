@@ -1,0 +1,118 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "game.h"
+static uint16_t fb[128*128];
+void px_fill(int x,int y,int w,int h,uint16_t c){
+  for(int j=y;j<y+h;j++) for(int i=x;i<x+w;i++)
+    if(i>=0&&i<128&&j>=0&&j<128) fb[j*128+i]=c;
+}
+static void save(const char*n){
+  FILE*f=fopen(n,"wb"); if(!f){ perror(n); return; }
+  fprintf(f,"P6\n128 128\n255\n");
+  for(int i=0;i<128*128;i++){
+    uint16_t c=fb[i];
+    unsigned char rgb[3]={(unsigned char)((c>>8)&0xF8),(unsigned char)((c>>3)&0xFC),(unsigned char)((c<<3)&0xF8)};
+    fwrite(rgb,1,3,f);
+  }
+  fclose(f);
+}
+static void park(Game &g){
+  // a lively mid-play look
+  g.p[0][0].x=PX0+5; g.p[0][0].y=64;
+  g.p[1][0].x=PX1-5; g.p[1][0].y=62;
+  g.p[0][1].x=70; g.p[0][1].y=52; g.p[0][2].x=78; g.p[0][2].y=78;
+  g.p[1][1].x=92; g.p[1][1].y=48; g.p[1][2].x=88; g.p[1][2].y=80;
+  g.holdT=0; g.holdI=1; g.ctrl=1; g.syncBall();
+  g.matchLeft=77*30; g.charges=3; g.lvlLabel=0; g.skillFlash=0; g.phase=2; g.over=false;
+}
+int main(){
+  Game g;
+
+  // 1. in-game pitch with score + timer
+  g.init(777); g.setDiff(0); g.phase=2; g.restart();
+  for(int i=0;i<80;i++) g.update();
+  park(g); g.score[0]=1; g.score[1]=0; g.charges=2; g.matchLeft=77*30;
+  g.render(); save("/tmp/pv/pitch.ppm");
+
+  // 2. kickoff
+  g.init(3); g.setDiff(0); g.phase=2; g.restart();
+  g.matchLeft=90*30; g.charges=3; g.lvlLabel=0; g.skillFlash=0;
+  g.render(); save("/tmp/pv/kickoff.ppm");
+
+  // 3. GOAL
+  g.init(5); g.phase=2; g.score[0]=1; g.score[1]=0; g.goalTimer=60; g.goalTeam=0;
+  g.matchLeft=70*30; g.charges=2; g.lvlLabel=0; g.skillFlash=0; g.over=false;
+  park(g); g.score[0]=1; g.goalTimer=60; g.goalTeam=0;
+  g.render(); save("/tmp/pv/goal.ppm");
+
+  // 4. FULL TIME
+  g.init(1); g.phase=2; g.score[0]=2; g.score[1]=1; g.over=true; g.skillFlash=0;
+  g.render(); save("/tmp/pv/fulltime.ppm");
+
+  // 5-7. difficulty select
+  for(int d=0;d<3;d++){
+    Game m; m.init(1); m.toMenu(); m.phase=0; m.menuSel=d; m.render();
+    char n[64]; snprintf(n,sizeof n,"/tmp/pv/level_%d.ppm",d); save(n);
+  }
+
+  // 8-10. skill cards
+  for(int k=0;k<3;k++){
+    Game m; m.init(1); m.phase=1; m.menuSel=k; m.audioOK=true; m.micLevel=0.35f; m.blowFlash=0;
+    m.render();
+    char n[64]; snprintf(n,sizeof n,"/tmp/pv/skill_%d.ppm",k); save(n);
+  }
+
+  // 11. blow meter + BLOW!
+  { Game m; m.init(1); m.phase=1; m.menuSel=0; m.audioOK=true; m.micLevel=0.92f; m.blowFlash=20;
+    m.render(); save("/tmp/pv/blow.ppm"); }
+
+  // 12. NO SKILL
+  { Game s; s.init(4); s.setDiff(0); s.phase=2; s.restart();
+    park(s); s.charges=0; s.flashKind=5; s.skillFlash=28; s.matchLeft=50*30; s.lvlLabel=0;
+    s.render(); save("/tmp/pv/no_skill.ppm"); }
+
+  // 13. Keeper Roar effect (blue in corners)
+  { Game r; r.init(4); r.setDiff(0); r.phase=2; r.restart();
+    r.skill=2; r.holdT=0; r.holdI=1; r.p[0][1].x=70; r.p[0][1].y=60; r.syncBall();
+    r.skillBlow();
+    for(int i=0;i<50;i++){ r.p[0][1].x=70; r.p[0][1].y=60; r.update(); r.holdT=0; r.holdI=1; r.syncBall(); }
+    r.matchLeft=55*30; r.lvlLabel=0; r.skillFlash=0; r.charges=2;
+    r.render(); save("/tmp/pv/roar_effect.ppm"); }
+
+  // 14. stagger after steal (no teleport, loser walking back)
+  { Game s; s.init(9); s.setDiff(0); s.phase=2; s.restart();
+    s.p[0][1].x=64; s.p[0][1].y=64; s.p[1][1].x=68; s.p[1][1].y=64;
+    s.p[0][2].x=50; s.p[0][2].y=80; s.p[1][2].x=90; s.p[1][2].y=80;
+    s.holdT=1; s.holdI=1; s.ctrl=1; s.tackleGrace=0; s.syncBall();
+    s.stealTo(0,1); s.ctrl=1;
+    for(int i=0;i<8;i++) s.update();
+    s.matchLeft=62*30; s.charges=3; s.lvlLabel=0; s.skillFlash=0;
+    s.render(); save("/tmp/pv/stagger.ppm"); }
+
+  // 15. kickoff with level label
+  { Game k; k.init(2); k.setDiff(1); k.phase=2; k.restart();
+    k.lvlLabel=40; k.matchLeft=90*30; k.render(); save("/tmp/pv/kickoff_label.ppm"); }
+
+  // gameplay frames for GIF: ~4s at 15 fps (every other 30fps frame) = 60 frames
+  { Game s; s.init(2026); s.setDiff(0); s.phase=2; s.restart();
+    int n=0;
+    for(int i=0;i<30*8 && n<60;i++){
+      if(s.holdT!=0){
+        float tx=s.holdT==1?s.p[1][s.holdI].x:s.bx, ty=s.holdT==1?s.p[1][s.holdI].y:s.by;
+        s.ctrl=s.dist(s.p[0][1].x,s.p[0][1].y,tx,ty)<=s.dist(s.p[0][2].x,s.p[0][2].y,tx,ty)?1:2;
+        s.userHold=true;
+      } else s.userHold=false;
+      if(s.holdT==0 && i%40==20) s.userClick(1);
+      if(s.holdT==0 && s.p[0][s.holdI].x>72 && i%70==50) s.userClick(2);
+      s.update();
+      if(i>=30 && (i%2)==0){ // skip first second (kickoff settle)
+        char nbuf[64]; snprintf(nbuf,sizeof nbuf,"/tmp/pv/gif/f%03d.ppm",n++);
+        s.lvlLabel=0; s.render(); save(nbuf);
+      }
+      if(s.over) break;
+    }
+    printf("gif frames %d\n",n);
+  }
+  printf("previews written\n");
+}
