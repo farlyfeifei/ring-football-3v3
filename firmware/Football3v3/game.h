@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <math.h>
+#include "sound.h"
 
 void px_fill(int x, int y, int w, int h, uint16_t c);  // provided by platform
 
@@ -69,6 +70,7 @@ struct Game {
   float trx[3] = {0,0,0}, try_[3] = {0,0,0};
   // ---- v0.6 stats (both teams) ----
   mutable float lastMargin = 0, lastDx = 0;   // keeper-model debug (host fitting)
+  int sndMask = 0;            // pending sound effects (SND_*), consumed by the platform
   int recvT = -1, recvI = 0;  // Simple Soccer ReceiveBall: intended pass receiver
   int kickKind = 0;        // last kick: 0 none, 1 pass, 2 shot, 3 back-pass to GK
   int stShots[2] = {0,0}, stOn[2] = {0,0}, stSaves[2] = {0,0}, stPassAtt[2] = {0,0}, stPassOK[2] = {0,0}, stBack = 0;
@@ -86,18 +88,33 @@ struct Game {
     p[team][1].y = p[team][1].ty = 64;
     holdT = team; holdI = 1;
     bvx = bvy = 0; kickCool = 0; kickT = -1; kickI = 0;
+    if (phase == 2) sndMask |= SND_WHISTLE;     // referee whistle: kickoff / restart after a goal
     tackleGrace = 30; aiTimer = (team == 1) ? (int)(8.f / M + 0.5f) : 40; roar = 0; dash = 0; ghost = 0;
     if (team == 0) { ctrl = 1; blueReact = reactFrames(); }
     syncBall();
   }
   int reactFrames() const { int f = (int)(24.0f / M + 0.5f); return f < 1 ? 1 : f; }
-  void setDiff(int d) { diff = d; M = d == 0 ? 1.5f : (d == 1 ? 1.8f : 2.16f); }
+  // v0.7: every blue ability driven by the difficulty factor is 20% lower than v0.6
+  //       (M: speed, reaction, decision timers; abil(): accuracy, power, keeper reach).
+  static constexpr float DIFF_SCALE = 0.8f;
+#ifndef KE0
+#define KE0 0.70f
+#define KE1 1.10f
+#define KE2 1.12f
+#endif
+#ifndef RED_AIM
+#define RED_AIM 1.0f
+#endif
+  void setDiff(int d) { diff = d; M = DIFF_SCALE * (d == 0 ? 1.5f : (d == 1 ? 1.8f : 2.16f)); }
   // Ability: difficulty scales ALL blue abilities proportionally (speed, reaction,
   // shot accuracy/power, pass accuracy/speed, keeper reach). Red is fixed at 1.0.
-  float abil(int t) const { return t == 1 ? powf(M / 1.8f, 0.75f) : 1.0f; }  // one factor for every blue ability: Rookie .87, Pro 1.0, Legend 1.15
+  float abil(int t) const { return t == 1 ? DIFF_SCALE * powf(M / (DIFF_SCALE * 1.8f), 0.75f) : 1.0f; }  // one factor for every blue ability: v0.7 Rookie .70, Pro .80, Legend .92 (v0.6: .87/1.0/1.15)
   float shotSpeed(int t) const { return t == 1 ? 4.0f * abil(1) : 4.2f; }
   float passSpeed(int t) const { return t == 1 ? 3.9f * abil(1) : 3.6f; }
-  float gkDive(int t) const { return t == 1 ? 1.90f * abil(1) : 1.90f; }
+  // v0.7 red shot assist: calibrated so red goals-per-shot are ~1.5x v0.6 at every level
+  // (the blue keeper is a little slower against RED shots; red aim is slightly truer).
+  float keeperEase() const { return diff == 0 ? KE0 : (diff == 1 ? KE1 : KE2); }
+  float gkDive(int t) const { return t == 1 ? 1.90f * abil(1) * keeperEase() : 1.90f; }
   float gkWalk(int t) const { return t == 1 ? 0.70f * abil(1) : 0.70f; }
   float bspd(float base) { float v = base * M; return v > 0.9f ? 0.9f : v; }  // never beat red's 0.9 sprint
   void restart() {
@@ -107,7 +124,7 @@ struct Game {
     for (int t = 0; t < 2; t++) { stShots[t] = stOn[t] = stSaves[t] = stPassAtt[t] = stPassOK[t] = 0; stXG[t] = 0; } stBack = 0; kickKind = 0;
     kickoff(0);
   }
-  void toMenu() { over = false; phase = 0; menuSel = diff; userHold = false; }
+  void toMenu() { over = false; phase = 0; menuSel = diff; userHold = false; sndMask = 0; }
   void startMatch() { phase = 2; restart(); }
   // menu input: ev 1 = click (cycle), 2 = long press (confirm)
   void menuEvent(int ev) {
@@ -285,7 +302,7 @@ struct Game {
     return clampf(a / 0.85f, 0.15f, 1.f);
   }
   float pOnTarget(int t, float sx, float sy) const {
-    return clampf(zoneBase(shotZone(t, sx)) * angleFactor(t, sx, sy) * abil(t), 0.04f, 0.96f);
+    return clampf(zoneBase(shotZone(t, sx)) * angleFactor(t, sx, sy) * abil(t) * (t == 0 ? RED_AIM : 1.f), 0.04f, 0.96f);
   }
   // keeper layer: the far corner we would aim at
   // aim at whichever corner the keeper is least likely to reach from here
@@ -483,13 +500,13 @@ struct Game {
     if (over) return;
     if (goalTimer > 0) {
       if (--goalTimer == 0) {
-        if (matchLeft <= 0) over = true;
+        if (matchLeft <= 0) { over = true; sndMask |= SND_FULLTIME; }
         else kickoff(1 - goalTeam);   // conceded team kicks off from center
       }
       return;
     }
     if (matchLeft > 0) matchLeft--;
-    else { over = true; return; }
+    else { over = true; sndMask |= SND_FULLTIME; return; }
     if (skillFlash > 0) skillFlash--;
     if (lvlLabel > 0) lvlLabel--;
     if (holdT == 1 && roar > 0) roar = 0;   // blue recovered the ball
@@ -720,6 +737,7 @@ struct Game {
     else aiTimer = wait;
   }
   void scored(int t) {
+    sndMask |= SND_CHEER;
     score[t]++; goalTeam = t; goalTimer = GOAL_PAUSE; bvx = bvy = 0; ghost = 0; roar = 0; dash = 0;
     bx = clampf(bx, PX0 - GOAL_D + 1, PX1 + GOAL_D - 1);   // ball rests inside the net
     by = clampf(by, GY0 + 1, GY1 - 1);
@@ -807,7 +825,7 @@ struct Game {
         if (sel) drawStr(64 - strW(diffName(d), 2) / 2 - 10, y, ">", 2, COL_YELLOW);
         for (int k = 0; k <= d; k++) box(64 + strW(diffName(d), 2) / 2 + 5 + k * 4, y + 3, 3, 3, sel ? COL_RED : C565(110, 50, 50));
       }
-      const char *m = menuSel == 0 ? "AI X1.5" : (menuSel == 1 ? "AI X1.8" : "AI X2.16");
+      const char *m = menuSel == 0 ? "AI X1.2" : (menuSel == 1 ? "AI X1.44" : "AI X1.73");
       drawCenter(100, m, 1, COL_WHITE);
       drawCenter(110, "CLICK NEXT HOLD OK", 1, gray);
     } else {

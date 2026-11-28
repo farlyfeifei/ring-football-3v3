@@ -17,11 +17,12 @@ int main(int argc,char**argv){
           } else {
             s.userHold=false;
             int held=s.frame-redStart;
-            if(s.holdI!=0 && held>12 && (int)s.frame-lastAct>9){   // human-ish reaction ~0.3s
+            if(s.holdI!=0 && held>10 && (int)s.frame-lastAct>9){   // human-ish reaction ~0.3s
               float sx=s.p[0][s.holdI].x, sy=s.p[0][s.holdI].y;
-              float x=s.xG(0,sx,sy); float pv; int mt=s.bestPass(0,s.holdI,false,pv);
+              float dline=PX1-sx;                                   // model-independent shooting rule: shoot once in range
+              float pv; int mt=s.bestPass(0,s.holdI,false,pv);
               float nd=s.markedBy(0,sx,sy);
-              if(x>=0.22f || (x>=0.12f && nd<7)) { s.userClick(2); lastAct=s.frame; }
+              if(dline<=34.f && sy>PY0+8 && sy<PY1-8) { s.userClick(2); lastAct=s.frame; }
               else if(nd<7 && sx<50 && (s.frame%7)==0) { s.userClick(3); lastAct=s.frame; }
               else if(mt>=0 && pv>0.10f && (nd<9 || held>50)) { s.userClick(1); lastAct=s.frame; }
             }
@@ -39,7 +40,7 @@ int main(int argc,char**argv){
     }
     float n=matches;
     printf("| %s x%.2f | %.2f : %.2f | %d/%d/%d | %.1f / %.1f | %.0f%% / %.0f%% | %.0f%% / %.0f%% | %.2f / %.2f | %.1f / %.1f | %.0f%% / %.0f%% | %.1f | %.0f%% |\n",
-      Game::diffName(d), d==0?1.5:(d==1?1.8:2.16), gR/n, gB/n, W,D,L, sh[0]/n, sh[1]/n,
+      Game::diffName(d), Game().M*0+0.8*(d==0?1.5:(d==1?1.8:2.16)), gR/n, gB/n, W,D,L, sh[0]/n, sh[1]/n,
       sh[0]?100.*on[0]/sh[0]:0, sh[1]?100.*on[1]/sh[1]:0, sh[0]?100.*gR/sh[0]:0, sh[1]?100.*gB/sh[1]:0,
       xg[0]/n, xg[1]/n, sv[0]/n, sv[1]/n, pa[0]?100.*po[0]/pa[0]:0, pa[1]?100.*po[1]/pa[1]:0, bp/n, 100.*redF/F);
   }

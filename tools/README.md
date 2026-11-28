@@ -19,6 +19,8 @@ cd tools/tests
 g++ -O2 -std=c++17 -I../../firmware/Football3v3 goal_test.cpp  -o goal_test  && ./goal_test   # 进球判定：无门将 6×200 必须 100%；有门将的扑救率
 g++ -O2 -std=c++17 -I../../firmware/Football3v3 input_test.cpp -o input_test && ./input_test  # 单击 / 双击 / 长按，以及回传门将
 g++ -O2 -std=c++17 -I../../firmware/Football3v3 match_sim.cpp  -o match_sim  && ./match_sim 100  # 每档 100 场 90 秒模拟
+g++ -O2 -std=c++17 -I../../firmware/Football3v3 sound_test.cpp -o sound_test && ./sound_test   # 合成三种音效，打印时长 / 峰值 / 主频，并写 /tmp/snd_*.wav
+g++ -O2 -std=c++17 -I../../firmware/Football3v3 sound_events_test.cpp -o sound_events_test && ./sound_events_test   # 开球 / 进球 / 重新开球 / 完场的声音事件
 g++ -O2 -std=c++17 -I../../firmware/Football3v3 shot_diag.cpp  -o shot_diag  && ./shot_diag   # 射门去向与模型对比
 g++ -O2 -std=c++17 -I../../firmware/Football3v3 keeper_fit_data.cpp -o kfd && ./kfd          # 导出门将层拟合数据到 /tmp/gkfit.csv
 ```

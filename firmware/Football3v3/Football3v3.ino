@@ -1,6 +1,7 @@
 // 3v3 pixel football for StackAnyWay AI ring (ESP32-S3, 128x128 GC9A01 round LCD)
 // Menus: level select -> skill select (click = next, hold 0.5 s = OK).
-// Attack (red has ball): click=pass, hold 0.5s=shoot.  Defense / loose ball: click=switch, hold=chase.
+// Attack (red has ball): click=pass, double click=back pass to keeper, hold 0.5s=shoot.  Defense / loose ball: click=switch, hold=chase.
+// v0.7: whistle / cheer / full-time sound effects through ES8311 + NS4150B (PA_EN high only while playing).
 // Skills are fired by BLOWING into the microphone (ES8311 codec).
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
@@ -23,6 +24,11 @@
 #define MIC_PGA_REG14       0x1A    // ES8311 reg 0x14: analog mic + PGA gain (0x1A = +30 dB)
 #define MIC_ADC_SCALE_REG16 0x24    // ES8311 reg 0x16: ADC gain scale
 #define MIC_DEBUG_PRINT     1       // print RMS to serial 4x per second
+// ======================= TUNABLE: sound effects =======================
+#define SND_DAC_VOL         0xB4    // ES8311 reg 0x32: 0xBF = 0 dB, 0.5 dB per step (0xB4 = -5.5 dB). Raise/lower for volume.
+#define SND_PA_WAKE_MS      20      // NS4150B needs a few ms after PA_EN goes high
+#define SND_MIC_TAIL_MS     600     // keep the blow detector muted this long after a sound (room echo + decay)
+// (sample peak is SND_PEAK in sound.h)
 // ========================================================================
 
 #define LCD_RST 38
@@ -31,7 +37,7 @@
 #define LCD_CS 41
 #define LCD_DC 42
 #define LCD_BL 14
-#define PA_EN 3          // speaker amp enable: keep LOW
+#define PA_EN 3          // speaker amp (NS4150B) enable: HIGH only while a sound plays
 #define KEY_PIN 0
 // audio (from schematic a17.pdf): ES8311 I2C on GP11 (SDA) / GP10 (SCL); I2S MCLK=GP8 BCLK=GP4 LRCK=GP6 ADC data out=GP5 DAC in=GP7
 #define I2C_SDA 11
@@ -40,7 +46,7 @@
 #define I2S_BCLK 4
 #define I2S_LRCK 6
 #define I2S_DIN  5       // ES8311 ASDOUT -> ESP (mic)
-#define I2S_DOUT 7       // ESP -> ES8311 DSDIN (unused)
+#define I2S_DOUT 7       // ESP -> ES8311 DSDIN (speaker path: whistle / cheer)
 #define ES8311_ADDR_A 0x18
 #define ES8311_ADDR_B 0x19
 
@@ -79,6 +85,9 @@ static volatile float g_level = 0.f;     // 0..1 for UI bar (1.0 = 1.5x trigger 
 static volatile float g_rms = 0.f, g_floor = 0.f, g_ratio = 0.f;
 static volatile bool g_audioOK = false;
 static uint8_t es_addr = 0;
+static volatile bool g_sndPlaying = false;       // a sound effect is playing: blow detector is muted
+static volatile uint32_t g_sndEndMs = 0;         // millis() when the last sound ended
+static QueueHandle_t g_sndQ = nullptr;
 
 static bool esWrite(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(es_addr); Wire.write(reg); Wire.write(val);
@@ -119,7 +128,9 @@ static bool es8311Init() {
   esWrite(0x14, MIC_PGA_REG14);        // analog mic, PGA gain
   esWrite(0x16, MIC_ADC_SCALE_REG16);  // ADC scale
   esWrite(0x17, 0xBF);                 // ADC volume 0 dB
-  esWrite(0x32, 0x00);                 // DAC volume muted
+  esWrite(0x37, 0x08);                 // DAC: bypass EQ
+  esWrite(0x31, 0x60);                 // DAC muted until a sound plays
+  esWrite(0x32, 0x00);                 // DAC volume 'off'
   return true;
 }
 
@@ -153,13 +164,16 @@ static void micTask(void *) {
     else { zeroMs = 0; okMs += BLOW_WIN_MS; if (okMs > 500 && !g_audioOK && zeroMs == 0) g_audioOK = true; }
     if (floorV < 0) floorV = (rms < 5 ? 5 : (rms > BLOW_FLOOR_MAX ? BLOW_FLOOR_MAX : rms));
     float thr = floorV * BLOW_K; if (thr < BLOW_ABS_MIN) thr = BLOW_ABS_MIN;
-    bool muted = g_btnDown || (now - g_btnChangeMs) < BLOW_MUTE_BTN_MS;
+    // never listen while the speaker is playing (and for a short tail): our own whistle / cheer is not a blow
+    bool sndMute = g_sndPlaying || (now - g_sndEndMs) < SND_MIC_TAIL_MS;
+    bool muted = g_btnDown || (now - g_btnChangeMs) < BLOW_MUTE_BTN_MS || sndMute;
     // a clipped / saturated signal is almost certainly a direct blow: relax the spectral test
     bool clipped = pk >= 30000;
     bool loud = !muted && rms > thr;
     bool cand = loud && (ratio >= BLOW_LF_RATIO || clipped);
     bool candLoud = !muted && rms > BLOW_LOUD_RMS;
     // after a trigger, wait until the blow's long decay tail has died away before arming again (prevents double fire)
+    if (sndMute) { armed = false; quiet = 0; hold = holdLoud = 0; }   // after the tail the detector must re-arm on a quiet window
     if (!armed) { if (rms < thr * 0.7f) quiet += BLOW_WIN_MS; else quiet = 0; if (quiet >= 60) { armed = true; quiet = 0; } cand = candLoud = false; hold = holdLoud = 0; }
     if (cand) hold += BLOW_WIN_MS; else hold = hold > 10 ? hold - 10 : 0;
     if (candLoud) holdLoud += BLOW_WIN_MS; else holdLoud = holdLoud > 10 ? holdLoud - 10 : 0;
@@ -179,8 +193,39 @@ static void micTask(void *) {
   }
 }
 
+// ---- speaker: synthesised effects (sound.h), played by their own task ----
+static void sndSendStereo(const int16_t *mono, int n) {
+  static int16_t st[512];
+  while (n > 0) {
+    int c = n > 256 ? 256 : n;
+    for (int i = 0; i < c; i++) { st[2 * i] = mono[i]; st[2 * i + 1] = mono[i]; }
+    i2s.write((uint8_t *)st, c * 4);
+    mono += c; n -= c;
+  }
+}
+static void sndPlay(int ev) {
+  static Synth syn;
+  static int16_t mono[256], zeros[256];
+  g_sndPlaying = true;                                  // mute the mic BEFORE any sound is produced
+  esWrite(0x32, SND_DAC_VOL); esWrite(0x31, 0x00);      // DAC volume + unmute
+  digitalWrite(PA_EN, HIGH);                            // amp on
+  for (int w = 0; w < SND_PA_WAKE_MS / 16 + 1; w++) sndSendStereo(zeros, 256);   // ~16 ms of silence per block
+  syn.start(ev);
+  int n;
+  while ((n = syn.fill(mono, 256)) > 0) sndSendStereo(mono, n);
+  for (int w = 0; w < 6; w++) sndSendStereo(zeros, 256);                        // ~100 ms silence tail
+  digitalWrite(PA_EN, LOW);                             // amp off
+  esWrite(0x31, 0x60); esWrite(0x32, 0x00);             // DAC muted again
+  g_sndEndMs = millis();
+  g_sndPlaying = false;
+}
+static void sndTask(void *) {
+  for (;;) { int ev = 0; if (xQueueReceive(g_sndQ, &ev, portMAX_DELAY) == pdTRUE && ev) sndPlay(ev); }
+}
+static void sndEnqueue(int ev) { if (g_sndQ) xQueueSend(g_sndQ, &ev, 0); }
+
 static void audioBegin() {
-  pinMode(PA_EN, OUTPUT); digitalWrite(PA_EN, LOW);          // speaker amp off
+  pinMode(PA_EN, OUTPUT); digitalWrite(PA_EN, LOW);          // speaker amp off (on only while a sound plays)
   i2s.setPins(I2S_BCLK, I2S_LRCK, I2S_DOUT, I2S_DIN, I2S_MCLK);
   if (!i2s.begin(I2S_MODE_STD, MIC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
     Serial.println("I2S begin failed -> skills off"); return;
@@ -189,6 +234,8 @@ static void audioBegin() {
   if (!es8311Init()) { Serial.println("ES8311 init failed -> skills off"); return; }
   g_audioOK = true;
   xTaskCreatePinnedToCore(micTask, "mic", 6144, nullptr, 3, nullptr, 0);
+  g_sndQ = xQueueCreate(4, sizeof(int));
+  xTaskCreatePinnedToCore(sndTask, "snd", 4096, nullptr, 2, nullptr, 0);
   Serial.println("Audio OK: mic task running (blow = skill)");
 }
 
@@ -213,7 +260,7 @@ void setup() {
   game.init(esp_random());
   game.toMenu();
   audioBegin();
-  Serial.println("Football3v3 v0.6: xG model + double-click back pass + blow fix");
+  Serial.println("Football3v3 v0.7: sound effects + easier red shots + blue -20%");
 }
 
 void loop() {
@@ -223,6 +270,14 @@ void loop() {
   if (ev) {
     if (game.phase != 2) { game.menuEvent(ev); Serial.printf("menu ev=%d phase=%d sel=%d\n", ev, game.phase, game.menuSel); }
     else { game.userClick(ev); Serial.println(ev == 1 ? "click" : (ev == 2 ? "shoot" : "double: back pass")); }
+  }
+  if (game.sndMask) {                      // game events -> speaker
+    int m = game.sndMask; game.sndMask = 0;
+    if (m & SND_FULLTIME) { sndEnqueue(SND_FULLTIME); Serial.println("SND fulltime"); }
+    else {
+      if (m & SND_CHEER)   { sndEnqueue(SND_CHEER);   Serial.println("SND cheer"); }
+      if (m & SND_WHISTLE) { sndEnqueue(SND_WHISTLE); Serial.println("SND whistle"); }
+    }
   }
   game.audioOK = g_audioOK;
   game.micLevel = g_level;
