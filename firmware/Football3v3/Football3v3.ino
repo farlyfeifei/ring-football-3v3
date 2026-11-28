@@ -6,16 +6,20 @@
 #include <Wire.h>
 #include <ESP_I2S.h>
 #include "game.h"
+#include "input.h"
 
 // ======================= TUNABLE: blow detection =======================
 #define MIC_RATE            16000   // Hz
 #define BLOW_WIN_MS         20      // RMS window
-#define BLOW_K              3.5f    // RMS must exceed noise floor * K ...
-#define BLOW_ABS_MIN        300.0f  // ... and this absolute RMS (int16 units)
-#define BLOW_LF_RATIO       0.55f   // share of energy below ~300 Hz (blowing is rumbly; speech is not)
-#define BLOW_HOLD_MS        250     // must stay loud this long
-#define BLOW_COOLDOWN_MS    1500
-#define BLOW_MUTE_BTN_MS    300     // ignore mic right after / during a button press (click noise)
+#define BLOW_K              3.0f    // RMS must exceed noise floor * K ...
+#define BLOW_ABS_MIN        400.0f  // ... and this absolute RMS (int16 units). Measured: ambient 12-40, real blows 3000-6000, click tails 100-250
+#define BLOW_FLOOR_MAX      50.0f   // noise floor never climbs above this
+#define BLOW_LF_RATIO       0.30f   // share of energy below ~300 Hz, smoothed ~100 ms. Measured real blows: 0.40-0.58 (old gate 0.55 rejected most)
+#define BLOW_LOUD_RMS       1200.0f // very loud sustained sound counts as a blow whatever its spectrum
+#define BLOW_HOLD_MS        160     // must stay loud this long (net: rises 20 ms/window, falls 10 ms/window)
+#define BLOW_LOUD_HOLD_MS   160     // hold needed for the BLOW_LOUD_RMS route
+#define BLOW_COOLDOWN_MS    1200
+#define BLOW_MUTE_BTN_MS    350     // ignore mic right after / during a button press (click noise)
 #define MIC_PGA_REG14       0x1A    // ES8311 reg 0x14: analog mic + PGA gain (0x1A = +30 dB)
 #define MIC_ADC_SCALE_REG16 0x24    // ES8311 reg 0x16: ADC gain scale
 #define MIC_DEBUG_PRINT     1       // print RMS to serial 4x per second
@@ -124,36 +128,53 @@ static void micTask(void *) {
   const int frames = (MIC_RATE / 1000) * BLOW_WIN_MS;
   float dc = 0, lp = 0, floorV = -1;
   const float aLP = 0.111f;                                      // ~300 Hz one-pole @16k
-  uint32_t hold = 0, cooldownUntil = 0, lastPrint = 0, zeroMs = 0, okMs = 0;
-  float lvl = 0;
+  bool armed = true; uint32_t quiet = 0;
+  uint32_t hold = 0, holdLoud = 0, cooldownUntil = 0, lastPrint = 0, zeroMs = 0, okMs = 0;
+  float lvl = 0, smT = 0, smL = 0;                               // smoothed total / low-band energy (~100 ms)
   for (;;) {
     size_t n = i2s.readBytes((char *)buf, sizeof(buf));
     if (n < sizeof(buf)) { vTaskDelay(1); continue; }
     uint32_t now = millis();
-    double eT = 0, eL = 0; bool anyNZ = false;
+    double eT = 0, eL = 0; bool anyNZ = false; int pk = 0;
     for (int i = 0; i < frames; i++) {
-      float x = (float)buf[i * 2];                 // left slot = mic
-      if (buf[i * 2] != 0) anyNZ = true;
+      int16_t raw16 = buf[i * 2];                  // left slot = mic
+      float x = (float)raw16;
+      if (raw16 != 0) anyNZ = true;
+      int a = raw16 < 0 ? -raw16 : raw16; if (a > pk) pk = a;
       dc += (x - dc) * 0.002f; x -= dc;
       lp += aLP * (x - lp);
       eT += x * x; eL += lp * lp;
     }
     float rms = sqrtf((float)(eT / frames));
-    float ratio = eT > 1.0 ? (float)(eL / eT) : 0.f;
+    smT += ((float)eT - smT) * 0.3f; smL += ((float)eL - smL) * 0.3f;
+    float ratio = smT > 1.f ? smL / smT : 0.f;
+    if (ratio > 1.f) ratio = 1.f;
     if (!anyNZ) { zeroMs += BLOW_WIN_MS; if (zeroMs > 3000 && g_audioOK) { g_audioOK = false; Serial.println("MIC: all-zero samples for 3 s -> skills disabled"); } }
     else { zeroMs = 0; okMs += BLOW_WIN_MS; if (okMs > 500 && !g_audioOK && zeroMs == 0) g_audioOK = true; }
-    if (floorV < 0) floorV = rms < 5 ? 5 : rms;
+    if (floorV < 0) floorV = (rms < 5 ? 5 : (rms > BLOW_FLOOR_MAX ? BLOW_FLOOR_MAX : rms));
     float thr = floorV * BLOW_K; if (thr < BLOW_ABS_MIN) thr = BLOW_ABS_MIN;
     bool muted = g_btnDown || (now - g_btnChangeMs) < BLOW_MUTE_BTN_MS;
-    bool cand = !muted && rms > thr && ratio >= BLOW_LF_RATIO;
-    if (cand) hold += BLOW_WIN_MS; else hold = hold > 40 ? hold - 40 : 0;
-    if (!muted && rms < floorV * 2.0f) { floorV += (rms - floorV) * 0.02f; if (floorV < 5) floorV = 5; }
-    if (hold >= BLOW_HOLD_MS && now > cooldownUntil) { g_blow = true; cooldownUntil = now + BLOW_COOLDOWN_MS; hold = 0; Serial.printf("BLOW! rms=%.0f ratio=%.2f thr=%.0f\n", rms, ratio, thr); }
+    // a clipped / saturated signal is almost certainly a direct blow: relax the spectral test
+    bool clipped = pk >= 30000;
+    bool loud = !muted && rms > thr;
+    bool cand = loud && (ratio >= BLOW_LF_RATIO || clipped);
+    bool candLoud = !muted && rms > BLOW_LOUD_RMS;
+    // after a trigger, wait until the blow's long decay tail has died away before arming again (prevents double fire)
+    if (!armed) { if (rms < thr * 0.7f) quiet += BLOW_WIN_MS; else quiet = 0; if (quiet >= 60) { armed = true; quiet = 0; } cand = candLoud = false; hold = holdLoud = 0; }
+    if (cand) hold += BLOW_WIN_MS; else hold = hold > 10 ? hold - 10 : 0;
+    if (candLoud) holdLoud += BLOW_WIN_MS; else holdLoud = holdLoud > 10 ? holdLoud - 10 : 0;
+    // noise floor follows only quiet windows (never the blow itself) and is capped
+    if (!muted && rms < floorV * 2.0f + 5.f) { floorV += (rms - floorV) * 0.02f; if (floorV < 5) floorV = 5; if (floorV > BLOW_FLOOR_MAX) floorV = BLOW_FLOOR_MAX; }
+    if ((hold >= BLOW_HOLD_MS || holdLoud >= BLOW_LOUD_HOLD_MS) && now > cooldownUntil) {
+      g_blow = true; cooldownUntil = now + BLOW_COOLDOWN_MS; hold = 0; holdLoud = 0; armed = false; quiet = 0;
+      Serial.printf("BLOW! rms=%.0f lf=%.2f pk=%d thr=%.0f\n", rms, ratio, pk, thr);
+    }
     float target = muted ? 0.f : (rms / thr) / 1.5f; if (target > 1.f) target = 1.f;
     lvl += (target - lvl) * 0.5f;
     g_level = lvl; g_rms = rms; g_floor = floorV; g_ratio = ratio;
 #if MIC_DEBUG_PRINT
-    if (now - lastPrint >= 250) { lastPrint = now; Serial.printf("MIC rms=%.0f floor=%.0f thr=%.0f lf=%.2f hold=%u%s\n", rms, floorV, thr, ratio, (unsigned)hold, muted ? " (muted)" : ""); }
+    if (now - lastPrint >= 250) { lastPrint = now; Serial.printf("MIC rms=%.0f pk=%d floor=%.0f thr=%.0f lf=%.2f hold=%u%s\n", rms, pk, floorV, thr, ratio, (unsigned)hold, muted ? " (muted)" : ""); }
+    else if (rms > 60 && now - lastPrint >= 60) { lastPrint = now; Serial.printf("MIC* rms=%.0f pk=%d floor=%.0f thr=%.0f lf=%.2f hold=%u%s\n", rms, pk, floorV, thr, ratio, (unsigned)hold, muted ? " (muted)" : ""); }
 #endif
   }
 }
@@ -172,34 +193,14 @@ static void audioBegin() {
 }
 
 // ============================ button ============================
-// 25 ms debounce. Release < 500 ms = click. Held 500 ms = long press (no click on release).
-static bool stable = false, raw = false, waitRelease = true, holding = false;
-static uint32_t rawSince = 0, pressStart = 0;
-
-static int pollButton(uint32_t now) {   // 0 none, 1 click, 2 long-press
+// See input.h: 25 ms debounce; hold 500 ms = long press; on attack a click waits
+// 300 ms for a second click (double click = back pass to our keeper).
+static BtnFSM btn;
+static int pollButton(uint32_t now) {   // 0 none, 1 click, 2 long-press, 3 double-click
   bool r = digitalRead(KEY_PIN) == LOW;
-  if (r != raw) { raw = r; rawSince = now; g_btnChangeMs = now; }
+  if (r != btn.raw) g_btnChangeMs = now;
   g_btnDown = r;
-  if (now - rawSince >= 25 && stable != raw) {
-    stable = raw;
-    if (waitRelease) { if (!stable) waitRelease = false; return 0; }
-    if (game.phase == 2 && game.over) {
-      if (stable) { game.toMenu(); waitRelease = true; Serial.println("-> menu"); }
-      return 0;
-    }
-    if (stable) { pressStart = now; holding = false; }
-    else {
-      if (holding) { holding = false; game.userHold = false; return 0; }
-      return 1;
-    }
-  }
-  if (!waitRelease && stable && !holding && !(game.phase == 2 && game.over) && now - pressStart >= 500) {
-    holding = true;
-    if (game.phase != 2) return 2;          // menu: confirm
-    if (game.holdT == 0) return 2;          // attack: shoot once
-    game.userHold = true;                   // defense / loose: chase while held
-  }
-  return 0;
+  return btn.feed(r, now, game);
 }
 
 void setup() {
@@ -212,7 +213,7 @@ void setup() {
   game.init(esp_random());
   game.toMenu();
   audioBegin();
-  Serial.println("Football3v3 v5: menus + blow skills");
+  Serial.println("Football3v3 v0.6: xG model + double-click back pass + blow fix");
 }
 
 void loop() {
@@ -221,7 +222,7 @@ void loop() {
   int ev = pollButton(now);
   if (ev) {
     if (game.phase != 2) { game.menuEvent(ev); Serial.printf("menu ev=%d phase=%d sel=%d\n", ev, game.phase, game.menuSel); }
-    else { game.userClick(ev); Serial.println(ev == 1 ? "click" : "shoot"); }
+    else { game.userClick(ev); Serial.println(ev == 1 ? "click" : (ev == 2 ? "shoot" : "double: back pass")); }
   }
   game.audioOK = g_audioOK;
   game.micLevel = g_level;

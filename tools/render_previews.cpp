@@ -19,8 +19,8 @@ static void save(const char*n){
 }
 static void park(Game &g){
   // a lively mid-play look
-  g.p[0][0].x=PX0+5; g.p[0][0].y=64;
-  g.p[1][0].x=PX1-5; g.p[1][0].y=62;
+  g.p[0][0].x=PX0+GK_GAP; g.p[0][0].y=64;
+  g.p[1][0].x=PX1-GK_GAP; g.p[1][0].y=62;
   g.p[0][1].x=70; g.p[0][1].y=52; g.p[0][2].x=78; g.p[0][2].y=78;
   g.p[1][1].x=92; g.p[1][1].y=48; g.p[1][2].x=88; g.p[1][2].y=80;
   g.holdT=0; g.holdI=1; g.ctrl=1; g.syncBall();
@@ -94,25 +94,39 @@ int main(){
   { Game k; k.init(2); k.setDiff(1); k.phase=2; k.restart();
     k.lvlLabel=40; k.matchLeft=90*30; k.render(); save("/tmp/pv/kickoff_label.ppm"); }
 
-  // gameplay frames for GIF: ~4s at 15 fps (every other 30fps frame) = 60 frames
-  { Game s; s.init(2026); s.setDiff(0); s.phase=2; s.restart();
-    int n=0;
-    for(int i=0;i<30*8 && n<60;i++){
-      if(s.holdT!=0){
-        float tx=s.holdT==1?s.p[1][s.holdI].x:s.bx, ty=s.holdT==1?s.p[1][s.holdI].y:s.by;
-        s.ctrl=s.dist(s.p[0][1].x,s.p[0][1].y,tx,ty)<=s.dist(s.p[0][2].x,s.p[0][2].y,tx,ty)?1:2;
-        s.userHold=true;
-      } else s.userHold=false;
-      if(s.holdT==0 && i%40==20) s.userClick(1);
-      if(s.holdT==0 && s.p[0][s.holdI].x>72 && i%70==50) s.userClick(2);
-      s.update();
-      if(i>=30 && (i%2)==0){ // skip first second (kickoff settle)
-        char nbuf[64]; snprintf(nbuf,sizeof nbuf,"/tmp/pv/gif/f%03d.ppm",n++);
-        s.lvlLabel=0; s.render(); save(nbuf);
+  // 16. double-click back pass: ball rolling to our own keeper
+  { Game s; s.init(11); s.setDiff(0); s.phase=2; s.restart();
+    park(s); s.p[0][1].x=46; s.p[0][1].y=58; s.p[1][1].x=52; s.p[1][1].y=52; s.p[1][2].x=70; s.p[1][2].y=78;
+    s.holdT=0; s.holdI=1; s.syncBall(); s.tackleGrace=30;
+    s.userClick(3);
+    for(int i=0;i<4;i++){ s.update(); }
+    s.matchLeft=48*30; s.lvlLabel=0; s.skillFlash=0; s.charges=3;
+    s.render(); save("/tmp/pv/back_pass.ppm"); }
+
+  // gameplay GIF: find a stretch that ends in a red goal (sim bot, Rookie)
+  for(int seed=2026; seed<2400; seed++){
+    Game s; s.init(seed); s.setDiff(0); s.phase=2; s.restart();
+    int goalAt=-1, lastAct=0, redStart=0, prev=s.holdT;
+    static uint16_t frames[200][128*128]; int nf=0;
+    for(int i=0;i<30*14;i++){
+      if(s.goalTimer==0){
+        if(s.holdT!=0){ float tx=s.holdT==1?s.p[1][s.holdI].x:s.bx, ty=s.holdT==1?s.p[1][s.holdI].y:s.by;
+          s.ctrl=s.dist(s.p[0][1].x,s.p[0][1].y,tx,ty)<=s.dist(s.p[0][2].x,s.p[0][2].y,tx,ty)?1:2; s.userHold=true; }
+        else { s.userHold=false; int held=s.frame-redStart;
+          if(s.holdI!=0 && held>12 && (int)s.frame-lastAct>9){ float sx=s.p[0][s.holdI].x, sy=s.p[0][s.holdI].y; float x=s.xG(0,sx,sy); float pv; int mt=s.bestPass(0,s.holdI,false,pv); float nd=s.markedBy(0,sx,sy);
+            if(x>=0.22f){ s.userClick(2); lastAct=s.frame; } else if(mt>=0 && pv>0.10f && (nd<9||held>50)){ s.userClick(1); lastAct=s.frame; } } }
       }
-      if(s.over) break;
+      s.update();
+      if(prev!=0&&s.holdT==0) redStart=s.frame; prev=s.holdT;
+      if((i%2)==0){ s.lvlLabel=0; s.render(); memcpy(frames[nf%200],fb,sizeof fb); nf++; }
+      if(s.goalTimer>0 && s.goalTeam==0 && goalAt<0) goalAt=nf;
+      if(goalAt>=0 && nf>=goalAt+18) break;
     }
-    printf("gif frames %d\n",n);
+    if(goalAt>=60){
+      int start=nf-80; if(start<0) start=0; int n=0;
+      for(int k=start;k<nf;k++){ memcpy(fb,frames[k%200],sizeof fb); char nbuf[64]; snprintf(nbuf,sizeof nbuf,"/tmp/pv/gif/f%03d.ppm",n++); save(nbuf); }
+      printf("gif seed %d frames %d\n",seed,n); break;
+    }
   }
   printf("previews written\n");
 }

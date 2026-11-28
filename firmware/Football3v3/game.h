@@ -21,6 +21,11 @@ static inline uint16_t C565(uint8_t r, uint8_t g, uint8_t b) {
 enum { PX0 = 18, PX1 = 110, PY0 = 28, PY1 = 100 };
 enum { GY0 = 51, GY1 = 77 };
 enum { GOAL_D = 4 };
+// Goal ZONE (the net, behind the goal line): right x=PX1+1..PX1+GOAL_D (111..114),
+// left x=PX0-GOAL_D..PX0-1 (14..17), y=GY0..GY1. Goal LINE is x=PX1 (110) / x=PX0 (18).
+enum { GK_GAP = 4 };          // keepers stand this many px in front of the goal line
+enum { SPR_PLAYER = 3, SPR_BALL = 2 };
+#define SHOT_FRICTION 0.993f        // shots roll on (passes/loose balls use 0.985)
 enum { MATCH_FRAMES = 90 * 30 };   // 90s at 30 fps
 enum { GOAL_PAUSE = 90 };          // 3s at 30 fps
 
@@ -58,14 +63,21 @@ struct Game {
   int skillFlash = 0, flashKind = 0;   // flashKind: 1..3 fired skill, 4 = wasted (MISS)
   int roar = 0, dash = 0, dashI = 1, ghost = 0, lvlLabel = 0;
   bool audioOK = false;    // set by platform
+  bool debugGoal = false;  // highlight the goal ZONE rectangles
   float micLevel = 0.f;    // 0..1 for the UI bar (platform)
   int blowFlash = 0;       // menu feedback when a blow is detected
   float trx[3] = {0,0,0}, try_[3] = {0,0,0};
+  // ---- v0.6 stats (both teams) ----
+  mutable float lastMargin = 0, lastDx = 0;   // keeper-model debug (host fitting)
+  int recvT = -1, recvI = 0;  // Simple Soccer ReceiveBall: intended pass receiver
+  int kickKind = 0;        // last kick: 0 none, 1 pass, 2 shot, 3 back-pass to GK
+  int stShots[2] = {0,0}, stOn[2] = {0,0}, stSaves[2] = {0,0}, stPassAtt[2] = {0,0}, stPassOK[2] = {0,0}, stBack = 0;
+  float stXG[2] = {0,0};
 
   void kickoff(int team) {
     for (int t = 0; t < 2; t++) {
       float s = t == 0 ? 1.f : -1.f;
-      float gx = t == 0 ? PX0 + 5 : PX1 - 5;
+      float gx = t == 0 ? PX0 + GK_GAP : PX1 - GK_GAP;
       p[t][0] = {gx, 64, gx, 64, 0, 0};
       p[t][1] = {64 - s * 20, 52, 64 - s * 20, 52, 0, 0};
       p[t][2] = {64 - s * 20, 76, 64 - s * 20, 76, 0, 0};
@@ -80,11 +92,19 @@ struct Game {
   }
   int reactFrames() const { int f = (int)(24.0f / M + 0.5f); return f < 1 ? 1 : f; }
   void setDiff(int d) { diff = d; M = d == 0 ? 1.5f : (d == 1 ? 1.8f : 2.16f); }
+  // Ability: difficulty scales ALL blue abilities proportionally (speed, reaction,
+  // shot accuracy/power, pass accuracy/speed, keeper reach). Red is fixed at 1.0.
+  float abil(int t) const { return t == 1 ? powf(M / 1.8f, 0.75f) : 1.0f; }  // one factor for every blue ability: Rookie .87, Pro 1.0, Legend 1.15
+  float shotSpeed(int t) const { return t == 1 ? 4.0f * abil(1) : 4.2f; }
+  float passSpeed(int t) const { return t == 1 ? 3.9f * abil(1) : 3.6f; }
+  float gkDive(int t) const { return t == 1 ? 1.90f * abil(1) : 1.90f; }
+  float gkWalk(int t) const { return t == 1 ? 0.70f * abil(1) : 0.70f; }
   float bspd(float base) { float v = base * M; return v > 0.9f ? 0.9f : v; }  // never beat red's 0.9 sprint
   void restart() {
     score[0] = score[1] = 0; goalTimer = 0; over = false;
     matchLeft = MATCH_FRAMES; frame = 0; userHold = false; ctrl = 1;
     charges = 3; skillFlash = 0; lvlLabel = 75; statPass = 0; statShot = 0;
+    for (int t = 0; t < 2; t++) { stShots[t] = stOn[t] = stSaves[t] = stPassAtt[t] = stPassOK[t] = 0; stXG[t] = 0; } stBack = 0; kickKind = 0;
     kickoff(0);
   }
   void toMenu() { over = false; phase = 0; menuSel = diff; userHold = false; }
@@ -105,6 +125,11 @@ struct Game {
   }
   static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
   // segment (x0,y0)->(x1,y1) crosses vertical goal line x=lineX inside [yLo,yHi]
+  static bool inGoalZone(float x, float y, bool right) {
+    if (y < (float)GY0 || y > (float)GY1) return false;
+    if (right) return x >= (float)PX1 && x <= (float)(PX1 + GOAL_D);
+    return         x <= (float)PX0 && x >= (float)(PX0 - GOAL_D);
+  }
   static bool segmentCrossesGoal(float x0, float y0, float x1, float y1,
                                  float lineX, float yLo, float yHi, bool intoRight) {
     auto inY = [&](float y) { return y >= yLo && y <= yHi; };
@@ -117,21 +142,31 @@ struct Game {
       bool past1 = intoRight ? (x1 >= lineX) : (x1 <= lineX);
       return past0 && past1 && inY(y1);
     }
-    // must be travelling toward the goal
     if (intoRight && dx < 0) return false;
     if (!intoRight && dx > 0) return false;
     float y = y0 + t * (y1 - y0);
     return inY(y);
   }
-  float dist(float ax, float ay, float bx_, float by_) { float dx = ax - bx_, dy = ay - by_; return sqrtf(dx * dx + dy * dy); }
+  static bool shotIsGoal(float x0, float y0, float x1, float y1, bool right) {
+    if (inGoalZone(x0, y0, right) || inGoalZone(x1, y1, right)) return true;
+    return segmentCrossesGoal(x0, y0, x1, y1, right ? (float)PX1 : (float)PX0,
+                              (float)GY0, (float)GY1, right);
+  }
+  // Pixel-accurate overlap of the drawn sprites (player 3x3, ball 2x2). No extra radius.
+  static bool spriteHit(float px, float py, int pw, float qx, float qy, int qw) {
+    int px0 = (int)(px + 0.5f) - pw / 2, py0 = (int)(py + 0.5f) - pw / 2;
+    int qx0 = (int)(qx + 0.5f) - qw / 2, qy0 = (int)(qy + 0.5f) - qw / 2;
+    return px0 < qx0 + qw && qx0 < px0 + pw && py0 < qy0 + qw && qy0 < py0 + pw;
+  }
+  float dist(float ax, float ay, float bx_, float by_) const { float dx = ax - bx_, dy = ay - by_; return sqrtf(dx * dx + dy * dy); }
 
   void kick(int t, int i, float tx, float ty, float speed) {
     float dx = tx - p[t][i].x, dy = ty - p[t][i].y;
     float d = sqrtf(dx * dx + dy * dy); if (d < 0.01f) { dx = t == 0 ? 1 : -1; dy = 0; d = 1; }
     bvx = dx / d * speed; bvy = dy / d * speed;
     bx = p[t][i].x + dx / d * 4; by = p[t][i].y + dy / d * 4;
-    holdT = -1; kickT = t; kickI = i; kickCool = 14;
-    gkReact[1 - t] = (t == 0) ? (int)(2.0f / M + 0.5f) : 2;    // short dive delay (shorter on higher levels)
+    holdT = -1; kickT = t; kickI = i; kickCool = 14; kickKind = 0; recvT = -1;
+    gkReact[1 - t] = (t == 0) ? (int)(3.0f / abil(1) + 0.5f) : 3;   // keeper reaction frames
   }
   int nearestMate(int t, int from) {
     int best = -1; float bd = 1e9;
@@ -212,17 +247,123 @@ struct Game {
     kickCool = 0;
     syncBall();
   }
-  float markedBy(int t, float x, float y) {
+  float markedBy(int t, float x, float y) const {
     float m = 99.f;
     for (int r = 0; r < 3; r++) { float d = dist(x, y, p[1-t][r].x, p[1-t][r].y); if (d < m) m = d; }
     return m;
   }
-  bool laneOpen(int t, float x0, float y0, float x1, float y1, float rad) {
+  bool laneOpen(int t, float x0, float y0, float x1, float y1, float rad) const {
     for (int s = 1; s <= 4; s++) {
       float u = s / 5.f, x = x0 + (x1 - x0) * u, y = y0 + (y1 - y0) * u;
       for (int r = 1; r < 3; r++) if (dist(x, y, p[1-t][r].x, p[1-t][r].y) < rad) return false;
     }
     return true;
+  }
+
+  // ===========================================================================
+  // Layered shot (xG) and pass models. Clean-room, ideas only:
+  //  * Buckland "Simple Soccer": a shot is attempted only if a random target
+  //    in the mouth is reachable and not intercepted; passes are tested for
+  //    "safe from interception" by comparing ball and opponent arrival times.
+  //  * HELIOS Base (MIT): candidate-action generation + evaluation (field
+  //    evaluator: value grows near the opponent goal / in the shooting area).
+  //  * Google Research Football (Apache-2.0): action set short pass / long
+  //    pass / shot / dribble scored by expected outcome.
+  // xG = P(on target | zone, angle, ability) * P(not blocked) * P(beats keeper)
+  // ===========================================================================
+  float goalLineX(int t) const { return t == 0 ? (float)PX1 : (float)PX0; }
+  // zone layer: back / middle / front third of the pitch from the shooter's view
+  int shotZone(int t, float sx) const {
+    float d = fabsf(goalLineX(t) - sx), L = (float)(PX1 - PX0);
+    return d < L / 3.f ? 2 : (d < 2.f * L / 3.f ? 1 : 0);   // 2 front, 1 mid, 0 back
+  }
+  float zoneBase(int z) const { return z == 2 ? 0.62f : (z == 1 ? 0.38f : 0.14f); }
+  // angle layer: visible opening of the mouth (radians) normalised
+  float angleFactor(int t, float sx, float sy) const {
+    float d = fabsf(goalLineX(t) - sx); if (d < 2.f) d = 2.f;
+    float a = fabsf(atan2f((float)GY1 - sy, d) - atan2f((float)GY0 - sy, d));
+    return clampf(a / 0.85f, 0.15f, 1.f);
+  }
+  float pOnTarget(int t, float sx, float sy) const {
+    return clampf(zoneBase(shotZone(t, sx)) * angleFactor(t, sx, sy) * abil(t), 0.04f, 0.96f);
+  }
+  // keeper layer: the far corner we would aim at
+  // aim at whichever corner the keeper is least likely to reach from here
+  float aimY(int t) const {
+    float lo = (float)GY0 + 2.5f, hi = (float)GY1 - 2.5f;
+    int h = holdT == t && holdI >= 0 ? holdI : 1;
+    float sx = p[t][h].x, sy = p[t][h].y;
+    return pBeatKeeper(t, sx, sy, lo) >= pBeatKeeper(t, sx, sy, hi) ? lo : hi;
+  }
+  float pBeatKeeper(int t, float sx, float sy, float ty) const {
+    const Player &g = p[1 - t][0];
+    float dx = fabsf(g.x - sx) - 2.5f; if (dx < 1.f) dx = 1.f;   // sprites touch 2.5px early
+    // flight time with the real rolling friction (v *= SHOT_FRICTION per frame)
+    float q = 1.f - dx * (1.f - SHOT_FRICTION) / shotSpeed(t);
+    float frames = q > 0.05f ? logf(q) / logf(SHOT_FRICTION) : 200.f;
+    int react = (t == 0) ? (int)(3.0f / abil(1) + 0.5f) : 3;
+    float move = gkDive(1 - t) * (frames - react * 0.65f); if (move < 0) move = 0;
+    float yAt = sy + (ty - sy) * (dx / (fabsf(goalLineX(t) - sx) + 0.001f));
+    float need = fabsf(yAt - g.y) - 2.5f;               // sprite half (1.5) + ball half (1)
+    lastMargin = need - move; lastDx = dx;
+    // logistic fit on 2161 simulated on-target shots (tools/v06 fitdata): margin and distance
+    float z = 1.93f + 0.105f * (need - move) - 0.139f * dx;
+    return clampf(1.f / (1.f + expf(-z)), 0.03f, 0.97f);
+  }
+  // block layer: outfield opponents near the shot lane
+  float pNotBlocked(int t, float sx, float sy, float tx, float ty) const {
+    float keep = 1.f, lx = tx - sx, ly = ty - sy, L2 = lx * lx + ly * ly + 1e-3f;
+    for (int r = 1; r < 3; r++) {
+      const Player &o = p[1 - t][r];
+      float u = ((o.x - sx) * lx + (o.y - sy) * ly) / L2;
+      if (u > 1.f) continue;
+      if (u < 0.f) u = 0.f;                          // a presser right at the shooter blocks too
+      float ex = sx + lx * u - o.x, ey = sy + ly * u - o.y, e = sqrtf(ex * ex + ey * ey);
+      float reach = 3.8f + 0.9f * 3.f * u;              // pickup radius + a few frames of movement
+      keep *= 1.f - 0.9f * clampf(1.f - (e - reach) / 4.f, 0.f, 1.f);
+    }
+    return keep;
+  }
+  float xG(int t, float sx, float sy) const {
+    float ty = aimY(t), tx = goalLineX(t);
+    return pOnTarget(t, sx, sy) * pNotBlocked(t, sx, sy, tx, ty) * pBeatKeeper(t, sx, sy, ty);
+  }
+  // pass model: accuracy by distance * interception risk (arrival-time race)
+  float pPassAcc(int t, float d) const { return clampf((1.02f - (d - 14.f) / 90.f) * (0.85f + 0.15f * abil(t)), 0.35f, 0.98f); }
+  float pIntercept(int t, float sx, float sy, float tx, float ty) const {
+    float lx = tx - sx, ly = ty - sy, L = sqrtf(lx * lx + ly * ly) + 1e-3f, safe = 1.f;
+    for (int r = 0; r < 3; r++) {
+      const Player &o = p[1 - t][r];
+      float u = ((o.x - sx) * lx + (o.y - sy) * ly) / (L * L);
+      if (u < 0.f || u > 1.05f) continue;
+      float ex = sx + lx * u - o.x, ey = sy + ly * u - o.y, e = sqrtf(ex * ex + ey * ey);
+      float tb = u * L / passSpeed(t);
+      float os = (1 - t == 1) ? bspdc(0.35f) : 0.90f; if (r == 0) os = gkWalk(1 - t);
+      float to = (e - 4.5f) / os; if (to < 0) to = 0;   // 3.8px pickup + ball half
+      safe *= 1.f - clampf(0.5f + (tb - to) / 8.f, 0.f, 0.95f);
+    }
+    return 1.f - safe;
+  }
+  float pPass(int t, int from, int to) const {
+    float sx = p[t][from].x, sy = p[t][from].y, tx = p[t][to].x, ty = p[t][to].y;
+    float d = sqrtf((tx - sx) * (tx - sx) + (ty - sy) * (ty - sy));
+    return pPassAcc(t, d) * (1.f - pIntercept(t, sx, sy, tx, ty));
+  }
+  // positional value (HELIOS-style field evaluator): threat from that spot
+  float spotValue(int t, float x, float y) const {
+    float adv = (t == 0) ? (x - PX0) : (PX1 - x);
+    return 0.6f * xG(t, x, y) + 0.004f * adv;
+  }
+  float bspdc(float base) const { float v = base * M; return v > 0.9f ? 0.9f : v; }
+  // best pass option; withGK lets the keeper be chosen (back pass)
+  int bestPass(int t, int from, bool withGK, float &val) const {
+    int best = -1; val = -1.f;
+    for (int i = 0; i < 3; i++) if (i != from) {
+      if (i == 0 && !withGK) continue;
+      float v = pPass(t, from, i) * (0.12f + spotValue(t, p[t][i].x, p[t][i].y)) - (i == 0 ? 0.05f : 0.f);
+      if (v > val) { val = v; best = i; }
+    }
+    return best;
   }
   int openMate(int t, int from) {
     int best = -1; float bs = -1e9f;
@@ -242,30 +383,45 @@ struct Game {
     float gx = t == 0 ? (float)PX1 : (float)PX0;
     return laneOpen(t, p[t][holdI].x, p[t][holdI].y, gx, 64.f, 7.f);
   }
+  // pass to teammate m (model decides accuracy; interception is physical)
+  void passTo(int t, int m, int kind) {
+    float sx = p[t][holdI].x, sy = p[t][holdI].y;
+    float tx = p[t][m].x, ty = p[t][m].y;
+    if (m != 0) { tx += (p[t][m].tx - p[t][m].x) * 0.35f; ty += (p[t][m].ty - p[t][m].y) * 0.35f; }  // lead runner
+    float d = dist(sx, sy, tx, ty);
+    float j = (frnd(0, 1) < pPassAcc(t, d)) ? 1.0f : 0.22f * d;     // accurate or mis-hit
+    tx += frnd(-j, j); ty += frnd(-j, j);
+    if (t == 1) statPass++;
+    stPassAtt[t]++;
+    if (kind == 3) stBack++;
+    kick(t, holdI, tx, ty, passSpeed(t) * (d > 30.f ? 1.15f : 1.f));
+    kickKind = kind; recvT = t; recvI = m;
+  }
   void doPass(int t) {
     if (holdT != t) return;
-    int m = (t == 1) ? openMate(t, holdI) : nearestMate(t, holdI);
+    float v; int m = bestPass(t, holdI, false, v);
+    if (m < 0) m = nearestMate(t, holdI);
     if (m < 0) return;
-    float tx = p[t][m].x, ty = p[t][m].y;
-    if (t == 1) {
-      tx += (p[t][m].tx - p[t][m].x) * 0.45f;   // lead the runner
-      ty += (p[t][m].ty - p[t][m].y) * 0.45f;
-      float j = 3.5f / M; tx += frnd(-j, j); ty += frnd(-j, j);
-      statPass++;
-    }
-    kick(t, holdI, tx, ty, t == 1 ? 4.4f : 3.4f);
+    passTo(t, m, 1);
+  }
+  void doBackPass(int t) {           // double-click: back pass to our own keeper
+    if (holdT != t || holdI == 0) return;
+    passTo(t, 0, 3);
   }
   void doShoot(int t) {
     if (holdT != t) return;
-    float gx = t == 0 ? (PX1 + GOAL_D + 1) : (PX0 - GOAL_D - 1);
-    // aim at the far corner of the mouth, away from the opposing GK
-    float gkY = p[1 - t][0].y;
-    float mid = 0.5f * (GY0 + GY1);
-    float corner = (gkY >= mid) ? (GY0 + 3.5f) : (GY1 - 3.5f);
-    float spread = (t == 1) ? 16.f / M : 11.0f;
-    float gy = corner + frnd(-spread, spread);
+    float sx = p[t][holdI].x, sy = p[t][holdI].y;
+    float x = xG(t, sx, sy);
+    float lo = (float)GY0 + 2.5f, hi = (float)GY1 - 2.5f;
+    float gx = goalLineX(t);              // aim point is ON the goal line (ball runs on into the net)
+    float gy;
+    bool on = frnd(0, 1) < pOnTarget(t, sx, sy);          // layer 1 decides on/off target
+    if (on) gy = clampf(aimY(t) + frnd(-3.f, 3.f), lo, hi);  // inside the posts, far side
+    else { float off = 2.f + frnd(0, 7.f); gy = (frnd(0, 1) < 0.5f) ? (GY0 - off) : (GY1 + off); }
     if (t == 1) statShot++;
-    kick(t, holdI, gx, gy, t == 1 ? 4.2f : 4.8f);
+    stShots[t]++; if (on) stOn[t]++; stXG[t] += x;
+    kick(t, holdI, gx, gy, shotSpeed(t));                  // layers 2-3 (block, keeper) are physical
+    kickKind = 2;
   }
   // ---------- skills (triggered by blowing into the mic) ----------
   void skillBlow() {
@@ -299,7 +455,7 @@ struct Game {
     skillFlash = 40;
   }
   void cycleCtrl() { ctrl = (ctrl == 1) ? 2 : 1; }
-  // n=1 click (pass or switch), n=2 long-press shoot (attack only)
+  // n=1 click (pass or switch), n=2 long-press shoot (attack only), n=3 double-click back pass
   void userClick(int n) {
     if (over) { restart(); return; }
     if (goalTimer > 0) return;
@@ -308,6 +464,9 @@ struct Game {
       else cycleCtrl();
     } else if (n == 2) {
       if (holdT == 0) doShoot(0);
+    } else if (n == 3) {
+      if (holdT == 0 && holdI != 0) doBackPass(0);   // double-click: back pass to our keeper
+      else if (holdT == 0) doPass(0);
     }
   }
 
@@ -362,16 +521,19 @@ struct Game {
     for (int t = 0; t < 2; t++) for (int i = 0; i < 3; i++) if (p[t][i].stun > 0) p[t][i].stun--;
     for (int t = 0; t < 2; t++) {
       Player &g = p[t][0];
-      float ty = holdT >= 0 && holdT == t ? 64 : by;
-      g.ty = clampf(ty, GY0 + 3, GY1 - 3); g.tx = g.x;
-      float gkspd = (t == 1) ? 0.55f * M : 1.1f;     // blue GK ~50% slower when tracking
+      // pin the keeper 4px in front of the goal line (never stand on the line)
+      g.x = g.tx = (t == 0) ? (float)(PX0 + GK_GAP) : (float)(PX1 - GK_GAP);
+      // Simple Soccer "interpose": stay on the ball-goal-centre line, i.e. near the middle
+      float ty = holdT >= 0 && holdT == t ? 64 : 64.f + (by - 64.f) * 0.35f;
+      g.ty = clampf(ty, GY0 + 3, GY1 - 3);
+      float gkspd = gkWalk(t);
       if (holdT < 0) {
         bool approaching = (t == 1) ? (bvx > 0.2f && bx < g.x + 2) : (bvx < -0.2f && bx > g.x - 2);
         if (approaching) {
           float dt = fabsf(bvx) > 0.05f ? (g.x - bx) / bvx : 0.f;
           if (dt < 0.f) dt = 0.f;
           g.ty = clampf(by + bvy * dt, GY0 + 3, GY1 - 3);
-          gkspd = (t == 1) ? 1.45f * M : 1.7f;        // dive across the mouth
+          gkspd = gkDive(t);
         }
       }
       if (gkReact[t] > 0) { gkReact[t]--; gkspd *= 0.35f; }
@@ -381,6 +543,7 @@ struct Game {
       if (holdT < 0) {
         float d1 = dist(p[t][1].x, p[t][1].y, bx, by), d2 = dist(p[t][2].x, p[t][2].y, bx, by);
         chaser = d1 < d2 ? 1 : 2;
+        if (recvT == t && recvI > 0) chaser = recvI;     // the intended receiver goes to meet the pass
       }
       for (int i = 1; i < 3; i++) {
         Player &q = p[t][i];
@@ -394,7 +557,7 @@ struct Game {
           q.tx = PX1 - 5; q.ty = (i == 1) ? PY0 + 4 : PY1 - 4; movePlayer(q, 2.2f); continue;
         }
         float wander = (t == 1) ? bspd(0.30f) : 0.60f;
-        float carry  = (t == 1) ? bspd(0.275f) : 0.55f;
+        float carry  = (t == 1) ? bspd(0.42f) : 0.55f;
         float chase  = (t == 1) ? bspd(0.35f) : 0.70f;
         if (holdT == t && holdI == i && q.burst > 0) {   // burst away from the player it just beat
           q.burst--;
@@ -443,6 +606,13 @@ struct Game {
           }
         } else if (t == 0 && holdT == 1) {          // red defends when blue has the ball
           defSpot(t, i, q.tx, q.ty); movePlayer(q, wander);
+        } else if (i == chaser && recvT == t && recvI == i) {
+          // ReceiveBall: run to the closest point on the ball's path (ahead of the ball)
+          float vv = bvx * bvx + bvy * bvy;
+          float u = vv > 1e-4f ? ((q.x - bx) * bvx + (q.y - by) * bvy) / vv : 0.f;
+          if (u < 0.f) u = 0.f; if (u > 25.f) u = 25.f;
+          q.tx = clampf(bx + bvx * u, PX0 + 2, PX1 - 2); q.ty = clampf(by + bvy * u, PY0 + 2, PY1 - 2);
+          movePlayer(q, chase);
         } else if (i == chaser) {
           // ChaseBall
           q.tx = bx; q.ty = by; movePlayer(q, chase);
@@ -461,7 +631,7 @@ struct Game {
       syncBall();
       int o = 1 - holdT;
       // contact is against the CARRIER body only (not the ball's 3px attach offset)
-      if (tackleGrace == 0) for (int i = 1; i < 3; i++) {
+      if (tackleGrace == 0 && holdI != 0) for (int i = 1; i < 3; i++) {
         if (p[o][i].stun > 0) continue;
         if (o == 1 && blueReact > 0) continue;   // blue still slow to react, but this does not block red
         float rc = (o == 1) ? 3.2f : 4.2f;
@@ -473,59 +643,81 @@ struct Game {
       if (holdT == 1) {
         if (--aiTimer <= 0) {
           int wait = (int)(9.f / M + 0.5f); if (wait < 2) wait = 2;   // ~0.3s / M
-          if (holdI == 0) { doPass(1); }                               // GK: release quickly to an open mate
-          else {
-            float dGoal = p[1][holdI].x - (float)PX0;
-            float dRed = markedBy(1, p[1][holdI].x, p[1][holdI].y);
-            int mate = openMate(1, holdI);
-            bool canPass = mate >= 0 && markedBy(1, p[1][mate].x, p[1][mate].y) >= 8.f
-                           && laneOpen(1, p[1][holdI].x, p[1][holdI].y, p[1][mate].x, p[1][mate].y, 6.f);
-            if (dGoal <= 35.f || (shootLaneClear(1) && dGoal <= 48.f)) doShoot(1);
-            else if (dRed < 12.f && canPass) doPass(1);
-            else aiTimer = wait;                                       // keep dribbling, recheck soon
-          }
+          if (holdI == 0) { doPass(1); }                               // GK: release quickly
+          else aiDecide(1, wait);
         }
       } else if (holdT == 0 && holdI == 0) {
-        if (--aiTimer <= 0) { aiTimer = 35 + rnd() % 45; doPass(0); }  // red GK always distributes
+        if (--aiTimer <= 0) { doPass(0); }                             // red GK auto-distributes
       }
     } else {
       float x0 = bx, y0 = by;
       trx[2] = trx[1]; try_[2] = try_[1]; trx[1] = trx[0]; try_[1] = try_[0]; trx[0] = bx; try_[0] = by;
-      bx += bvx; by += bvy; bvx *= 0.985f; bvy *= 0.985f;
-      // goal: any path that crosses the drawn goal line inside the drawn mouth
-      if (segmentCrossesGoal(x0, y0, bx, by, PX1, GY0, GY1, true))  { scored(0); return; }
-      if (segmentCrossesGoal(x0, y0, bx, by, PX0, GY0, GY1, false)) { scored(1); return; }
-      // pitch top/bottom (only while on the field)
-      if (bx >= PX0 && bx <= PX1) {
-        if (by < PY0 + 1) { by = PY0 + 1; bvy = fabsf(bvy); }
-        if (by > PY1 - 1) { by = PY1 - 1; bvy = -fabsf(bvy); }
+      float nx = bx + bvx, ny = by + bvy; float fr = kickKind == 2 ? SHOT_FRICTION : 0.985f; bvx *= fr; bvy *= fr;
+      // Swept movement in <=1px sub-steps: everything is tested in PATH ORDER, so a
+      // fast ball can neither tunnel through a keeper sprite nor skip the goal line.
+      // In each sub-step the goal (line crossing or net zone) is checked FIRST.
+      int n = (int)ceilf(fmaxf(fabsf(nx - x0), fabsf(ny - y0))); if (n < 1) n = 1;
+      float px = x0, py = y0;
+      bool stopped = false;
+      for (int k = 1; k <= n && !stopped; k++) {
+        float cx = x0 + (nx - x0) * k / n, cy = y0 + (ny - y0) * k / n;
+        if (shotIsGoal(px, py, cx, cy, true))  { bx = cx; by = cy; scored(0); return; }
+        if (shotIsGoal(px, py, cx, cy, false)) { bx = cx; by = cy; scored(1); return; }
+        // walls: the END LINE is x=PX1/PX0 itself. A ball only bounces if its path
+        // crosses that line OUTSIDE the posts (inside the posts it was a goal above).
+        if (cx > (float)PX1) { bx = (float)PX1 - 0.5f; by = cy; bvx = -fabsf(bvx) * 0.8f; stopped = true; break; }
+        if (cx < (float)PX0) { bx = (float)PX0 + 0.5f; by = cy; bvx =  fabsf(bvx) * 0.8f; stopped = true; break; }
+        if (cy < (float)PY0 + 1) { bx = cx; by = (float)PY0 + 1; bvy =  fabsf(bvy); stopped = true; break; }
+        if (cy > (float)PY1 - 1) { bx = cx; by = (float)PY1 - 1; bvy = -fabsf(bvy); stopped = true; break; }
+        px = cx; py = cy;
+        if (ghost > 0) continue;
+        if (collide(cx, cy)) { bx = cx; by = cy; return; }
       }
-      // end lines: bounce only OUTSIDE the goal mouth (never eat a shot on the line)
-      if (bx > PX1 - 1 && !(by >= GY0 && by <= GY1)) { bx = PX1 - 1; bvx = -fabsf(bvx) * 0.8f; }
-      if (bx < PX0 + 1 && !(by >= GY0 && by <= GY1)) { bx = PX0 + 1; bvx =  fabsf(bvx) * 0.8f; }
-      float sp = sqrtf(bvx * bvx + bvy * bvy);
+      if (!stopped) { bx = nx; by = ny; }
       if (ghost > 0) { if (--ghost == 0) { bvx *= 0.35f; bvy *= 0.35f; } }
-      for (int t = 0; t < 2 && ghost == 0; t++) {
-        Player &g = p[t][0];
-        if (kickCool > 0 && kickT == t && kickI == 0) continue;
-        // already past this keeper into the net? leave it (goal check handles it next frame / this frame)
-        if (t == 1 && bx >= PX1) continue;
-        if (t == 0 && bx <= PX0) continue;
-        // blue GK: smaller reach so far-post shots can beat him
-        float rx = (t == 1) ? (3.4f * M > 5.2f ? 5.2f : 3.4f * M) : 4.0f;
-        float ry = (t == 1) ? (4.2f * M > 6.0f ? 6.0f : 4.2f * M) : 4.5f;
-        if (fabsf(g.x - bx) < rx && fabsf(g.y - by) < ry) {
-          int saveChance = (t == 1) ? (int)(75 * M > 94 ? 94 : 75 * M) : 80;
-          if (sp < 0.8f || rnd() % 100 < saveChance) { holdT = t; holdI = 0; tackleGrace = 20; aiTimer = (t == 1) ? (int)(5.f / M + 0.5f) : (30 + rnd() % 30); }
-          else { bvx = -bvx * 0.55f; bvy += frnd(-2.0f, 2.0f); bx += bvx * 2; kickCool = 8; kickT = t; kickI = 0; }
-          break;
-        }
-      }
-      if (holdT < 0 && ghost == 0) for (int t = 0; t < 2 && holdT < 0; t++) for (int i = 1; i < 3; i++) {
-        if (kickCool > 0 && kickT == t && kickI == i) continue;
-        if (dist(p[t][i].x, p[t][i].y, bx, by) < 3.8f) { holdT = t; holdI = i; tackleGrace = 20; aiTimer = (t == 1) ? (int)(4.f / M + 0.5f) : (35 + rnd() % 40); break; }
-      }
     }
+  }
+  // ball at (cx,cy) touches a player? keeper = exact 3x3 sprite vs 2x2 ball.
+  bool collide(float cx, float cy) {
+    for (int t = 0; t < 2; t++) {
+      Player &g = p[t][0];
+      if (kickCool > 0 && kickT == t && kickI == 0) continue;
+      if (t == 1 && cx >= (float)PX1) continue;
+      if (t == 0 && cx <= (float)PX0) continue;
+      if (spriteHit(g.x, g.y, SPR_PLAYER, cx, cy, SPR_BALL)) { collect(t, 0); return true; }
+    }
+    for (int t = 0; t < 2; t++) for (int i = 1; i < 3; i++) {
+      if (kickCool > 0 && kickT == t && kickI == i) continue;
+      if (dist(p[t][i].x, p[t][i].y, cx, cy) < 3.8f) { collect(t, i); return true; }
+    }
+    return false;
+  }
+  void collect(int t, int i) {
+    if (kickT >= 0 && kickKind != 0) {
+      if ((kickKind == 1 || kickKind == 3) && t == kickT) stPassOK[t]++;
+      if (kickKind == 2 && t != kickT && i == 0) stSaves[t]++;
+    }
+    kickKind = 0; recvT = -1;
+    holdT = t; holdI = i; tackleGrace = 20;
+    if (i == 0) aiTimer = (t == 1) ? (int)(8.f / M + 0.5f) : 36;      // red GK: ~1.2s then auto pass
+    else aiTimer = (t == 1) ? (int)(4.f / M + 0.5f) : (35 + rnd() % 40);
+    bvx = bvy = 0;
+    syncBall();
+  }
+
+  // Action selection from the models (HELIOS-style candidate evaluation)
+  void aiDecide(int t, int wait) {
+    float sx = p[t][holdI].x, sy = p[t][holdI].y;
+    float shootV = xG(t, sx, sy);
+    float pv; int m = bestPass(t, holdI, false, pv);
+    float nd = markedBy(t, sx, sy);
+    float keep = clampf((nd - 4.f) / 14.f, 0.15f, 1.f);              // dribble survives pressure?
+    float ax = sx + (t == 0 ? 10.f : -10.f);
+    float dribV = keep * (0.12f + spotValue(t, ax, sy)) * 0.92f;
+    float thr = 0.22f * abil(t) * abil(t);   // weaker sides also take lower-quality shots
+    if (shootV >= thr || (shootV >= 0.5f * thr && shootV >= pv && shootV >= dribV * 0.8f)) doShoot(t);
+    else if (m >= 0 && ((pv > dribV && pv > 0.06f) || (nd < 9.f && pv > 0.03f))) passTo(t, m, 1);
+    else aiTimer = wait;
   }
   void scored(int t) {
     score[t]++; goalTeam = t; goalTimer = GOAL_PAUSE; bvx = bvy = 0; ghost = 0; roar = 0; dash = 0;
@@ -658,10 +850,14 @@ struct Game {
     box(64, PY0, 1, PY1 - PY0 + 1, COL_WHITE);
     circleO(64, 64, 9, COL_WHITE); box(63, 63, 3, 3, COL_WHITE);
     rectO(PX0, 42, PX0 + 11, 86, COL_WHITE); rectO(PX1 - 11, 42, PX1, 86, COL_WHITE);
-    box(PX0 - GOAL_D, GY0, GOAL_D, GY1 - GY0 + 1, COL_NET);
-    box(PX1 + 1, GY0, GOAL_D, GY1 - GY0 + 1, COL_NET);
+    box(PX0 - GOAL_D, GY0, GOAL_D, GY1 - GY0 + 1, debugGoal ? COL_YELLOW : COL_NET);
+    box(PX1 + 1, GY0, GOAL_D, GY1 - GY0 + 1, debugGoal ? COL_YELLOW : COL_NET);
     rectO(PX0 - GOAL_D, GY0, PX0 - 1, GY1, COL_WHITE);
     rectO(PX1 + 1, GY0, PX1 + GOAL_D, GY1, COL_WHITE);
+    if (debugGoal) {
+      box(PX0, GY0, 1, GY1 - GY0 + 1, COL_YELLOW);
+      box(PX1, GY0, 1, GY1 - GY0 + 1, COL_YELLOW);
+    }
     char a = '0' + (score[0] % 10), b = '0' + (score[1] % 10);
     drawCh(46, 11, a, 2, COL_RED); drawCh(61, 11, ':', 2, COL_WHITE); drawCh(76, 11, b, 2, COL_BLUE);
     // skill charges: 3 small dots under the score
