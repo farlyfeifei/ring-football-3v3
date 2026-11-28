@@ -243,7 +243,7 @@ static void audioBegin() {
 // See input.h: 25 ms debounce; hold 500 ms = long press; on attack a click waits
 // 300 ms for a second click (double click = back pass to our keeper).
 static BtnFSM btn;
-static int pollButton(uint32_t now) {   // 0 none, 1 click, 2 long-press, 3 double-click
+static int pollButton(uint32_t now) {   // 0 none, 1 click, 2 long-press, 3 double-click, 4 exit
   bool r = digitalRead(KEY_PIN) == LOW;
   if (r != btn.raw) g_btnChangeMs = now;
   g_btnDown = r;
@@ -260,7 +260,7 @@ void setup() {
   game.init(esp_random());
   game.toMenu();
   audioBegin();
-  Serial.println("Football3v3 v0.7: sound effects + easier red shots + blue -20%");
+  Serial.println("Football3v3 v0.8: triple-click exit");
 }
 
 void loop() {
@@ -269,7 +269,10 @@ void loop() {
   int ev = pollButton(now);
   if (ev) {
     if (game.phase != 2) { game.menuEvent(ev); Serial.printf("menu ev=%d phase=%d sel=%d\n", ev, game.phase, game.menuSel); }
-    else { game.userClick(ev); Serial.println(ev == 1 ? "click" : (ev == 2 ? "shoot" : "double: back pass")); }
+    else {
+      game.userClick(ev);
+      Serial.println(ev == 1 ? "click" : (ev == 2 ? "shoot" : (ev == 3 ? "double: back pass" : "triple: exit")));
+    }
   }
   if (game.sndMask) {                      // game events -> speaker
     int m = game.sndMask; game.sndMask = 0;

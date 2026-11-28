@@ -71,6 +71,7 @@ struct Game {
   // ---- v0.6 stats (both teams) ----
   mutable float lastMargin = 0, lastDx = 0;   // keeper-model debug (host fitting)
   int sndMask = 0;            // pending sound effects (SND_*), consumed by the platform
+  int exitFlash = 0;          // v0.8: brief EXIT banner, then back to the level menu
   int recvT = -1, recvI = 0;  // Simple Soccer ReceiveBall: intended pass receiver
   int kickKind = 0;        // last kick: 0 none, 1 pass, 2 shot, 3 back-pass to GK
   int stShots[2] = {0,0}, stOn[2] = {0,0}, stSaves[2] = {0,0}, stPassAtt[2] = {0,0}, stPassOK[2] = {0,0}, stBack = 0;
@@ -124,7 +125,7 @@ struct Game {
     for (int t = 0; t < 2; t++) { stShots[t] = stOn[t] = stSaves[t] = stPassAtt[t] = stPassOK[t] = 0; stXG[t] = 0; } stBack = 0; kickKind = 0;
     kickoff(0);
   }
-  void toMenu() { over = false; phase = 0; menuSel = diff; userHold = false; sndMask = 0; }
+  void toMenu() { over = false; phase = 0; menuSel = diff; userHold = false; sndMask = 0; exitFlash = 0; dash = 0; }
   void startMatch() { phase = 2; restart(); }
   // menu input: ev 1 = click (cycle), 2 = long press (confirm)
   void menuEvent(int ev) {
@@ -442,7 +443,7 @@ struct Game {
   }
   // ---------- skills (triggered by blowing into the mic) ----------
   void skillBlow() {
-    if (phase != 2 || over || goalTimer > 0) return;
+    if (phase != 2 || over || goalTimer > 0 || exitFlash > 0) return;
     if (charges <= 0) { flashKind = 5; skillFlash = 30; return; }   // ~1s "NO SKILL"
     charges--;
     bool ok = false;
@@ -472,8 +473,16 @@ struct Game {
     skillFlash = 40;
   }
   void cycleCtrl() { ctrl = (ctrl == 1) ? 2 : 1; }
-  // n=1 click (pass or switch), n=2 long-press shoot (attack only), n=3 double-click back pass
+  void requestExit() {
+    if (phase != 2 || exitFlash > 0 || over) return;
+    userHold = false; dash = 0; roar = 0;
+    exitFlash = 24;                              // ~0.8 s of EXIT, then toMenu()
+  }
+  // n=1 click (pass or switch), n=2 long-press shoot (attack only),
+  // n=3 double-click back pass, n=4 triple-click exit to the level menu
   void userClick(int n) {
+    if (n == 4) { requestExit(); return; }
+    if (exitFlash > 0) return;
     if (over) { restart(); return; }
     if (goalTimer > 0) return;
     if (n == 1) {
@@ -496,6 +505,7 @@ struct Game {
   void update() {
     frame++;
     if (blowFlash > 0) blowFlash--;
+    if (exitFlash > 0) { if (--exitFlash == 0) toMenu(); return; }
     if (phase != 2) return;
     if (over) return;
     if (goalTimer > 0) {
@@ -903,6 +913,11 @@ struct Game {
       box(30, 52, 68, 24, COL_BLACK);
       rectO(30, 52, 97, 75, goalTeam == 0 ? COL_RED : COL_BLUE);
       drawStr(36, 56, "GOAL!", 3, c);
+    }
+    if (exitFlash > 0) {
+      uint16_t c = ((exitFlash / 4) & 1) ? COL_YELLOW : COL_WHITE;
+      box(34, 52, 60, 24, COL_BLACK); rectO(34, 52, 93, 75, c);
+      drawStr(42, 56, "EXIT", 3, c);
     }
   }
 };
